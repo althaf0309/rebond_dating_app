@@ -1,13 +1,20 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Call } from '@prisma/client';
 import { LIMITS, sparksPerMinute, splitPaise } from '@app/shared';
 import type { CallInfo } from '@app/shared';
-import { fail, lock, lockPair, orderedPair, PrismaService, RateLimiter } from '../common';
+import { fail, lock, lockPair, orderedPair, PrismaService, RateLimiter, Tx } from '../common';
 import { config } from '../config';
 import { fullUser, ProfilesService } from '../profiles/profiles.service';
 import { RealtimeGateway } from '../realtime.gateway';
 import { RoomsService } from '../rooms/rooms.service';
 import { talkRoomFor } from '../talk/talk.service';
+
+const MINUTE = 60_000;
+/** The apps report every LIMITS.callAliveSeconds; a paid call neither has reported for this long is over. */
+const LOST_MS = LIMITS.callAliveSeconds * 3 * 1000 + 15_000;
+const SWEEP_MS = 30_000;
+/** After a restart, how long the apps get to report again before a call counts as lost. */
+const FIRST_SWEEP_MS = MINUTE;
 
 /**
  * One-to-one voice and video calls, of two kinds:
@@ -15,19 +22,48 @@ import { talkRoomFor } from '../talk/talk.service';
  * - Calling area (`talk`): to someone who switched on calls, no match needed. The caller pays
  *   sparksPerMinute(video) for each minute as it starts: the first when the call is answered,
  *   then one a minute. The rupee value of those Sparks is shared by REVENUE_SPLIT, and the
- *   answerer's part goes to their earnings at once. The call ends when the next minute can't be paid.
+ *   answerer's part goes to their earnings at once. The call ends when the next minute can't be paid,
+ *   or when neither app has said it is still connected. Timers do the charging; `sweep` takes over
+ *   from the database when they are gone (after a restart).
  * Media goes peer to peer over WebRTC; the server only rings, relays the connection set-up (see
  * RealtimeGateway), meters paid calls and keeps the call history.
  */
 @Injectable()
-export class CallsService implements OnModuleDestroy {
+export class CallsService implements OnModuleInit, OnModuleDestroy {
+  private readonly log = new Logger('Calls');
   private readonly timers = new Map<string, NodeJS.Timeout>();
+  private sweeper?: NodeJS.Timeout;
   constructor(
     private readonly db: PrismaService, private readonly rooms: RoomsService, private readonly realtime: RealtimeGateway,
     private readonly limiter: RateLimiter, private readonly profiles: ProfilesService,
   ) {}
 
-  onModuleDestroy() { for (const t of this.timers.values()) clearTimeout(t); }
+  onModuleInit() {
+    // Tests call sweep() themselves.
+    if (config.NODE_ENV === 'test') return;
+    const run = () => {
+      void this.sweep().catch((e: Error) => this.log.error(`Sweep failed: ${e.message}`)).finally(() => { if (this.sweeper) this.sweeper = setTimeout(run, SWEEP_MS); });
+    };
+    this.sweeper = setTimeout(run, FIRST_SWEEP_MS);
+  }
+  onModuleDestroy() {
+    clearTimeout(this.sweeper); this.sweeper = undefined;
+    for (const t of this.timers.values()) clearTimeout(t);
+  }
+
+  /**
+   * Finishes what lost timers left behind: rings nobody answered, and paid calls whose next minute
+   * is overdue. Time that passed while the server was down is not charged.
+   */
+  async sweep() {
+    const late = new Date(Date.now() - 5000); // a live timer is never this late
+    const [ringing, overdue] = await Promise.all([
+      this.db.call.findMany({ where: { endedAt: null, status: 'RINGING', createdAt: { lt: new Date(+late - LIMITS.ringSeconds * 1000) } }, select: { id: true }, take: 100 }),
+      this.db.call.findMany({ where: { endedAt: null, status: 'ANSWERED', talk: true, OR: [{ paidUntil: { lt: late } }, { paidUntil: null, answeredAt: { lt: late } }] }, select: { id: true }, take: 100 }),
+    ]);
+    for (const c of ringing) await this.finish(c.id, 'MISSED', true);
+    for (const c of overdue) await this.nextMinute(c.id);
+  }
 
   iceServers() { return { iceServers: config.ICE_SERVERS.split(',').map((u) => u.trim()).filter(Boolean).map((urls) => ({ urls })) }; }
 
@@ -95,20 +131,40 @@ export class CallsService implements OnModuleDestroy {
     if (c.talk) await this.chargeMinute(callId);
   }
 
+  /** Either app, every LIMITS.callAliveSeconds while the two are connected. Refused once the call is over, so an app that missed the end closes its screen. */
+  async alive(userId: string, callId: string) {
+    const n = await this.db.call.updateMany({ where: { id: callId, status: 'ANSWERED', endedAt: null, OR: [{ callerId: userId }, { calleeId: userId }] }, data: { aliveAt: new Date() } });
+    if (n.count) return;
+    await this.mine(callId, userId);
+    throw fail(409, 'CALL_ENDED', 'This call has ended');
+  }
+
+  /** The paid time has run out: charges the next minute, or ends a call that neither app says is connected. */
+  async nextMinute(callId: string): Promise<boolean> {
+    const c = await this.db.call.findUnique({ where: { id: callId } });
+    if (!c || c.endedAt) return false;
+    if (!c.aliveAt || +c.aliveAt < Date.now() - LOST_MS) {
+      await this.finish(callId, 'MISSED', true, undefined, c.aliveAt ?? c.answeredAt ?? undefined);
+      return false;
+    }
+    return this.chargeMinute(callId, true);
+  }
+
   /**
    * Charges the minute that is starting and books the next one. Returns false when the call is
    * over: already ended, or the caller can't pay this minute (then it ends with NO_SPARKS).
-   * Runs under the caller's lock, so it never overlaps a purchase or the end of the call.
+   * Runs under the caller's lock, so it never overlaps a purchase or the end of the call. With
+   * `ifDue` it leaves a minute that is already paid alone, so two processes never both charge it.
    */
-  async chargeMinute(callId: string): Promise<boolean> {
+  async chargeMinute(callId: string, ifDue = false): Promise<boolean> {
     clearTimeout(this.timers.get(callId)); this.timers.delete(callId);
     const r = await this.db.$transaction(async (tx) => {
       const c = await tx.call.findUnique({ where: { id: callId } });
       if (!c?.talk || c.status !== 'ANSWERED' || c.endedAt) return null;
       await lock(tx, `plan:${c.callerId}`);
       const now = await tx.call.findUniqueOrThrow({ where: { id: callId } });
-      if (now.endedAt) return null;
-      const rate = sparksPerMinute(c.video), caller = await tx.user.findUniqueOrThrow({ where: { id: c.callerId } });
+      if (now.endedAt || (ifDue && now.paidUntil && +now.paidUntil > Date.now())) return null;
+      const rate = sparksPerMinute(now.video), caller = await tx.user.findUniqueOrThrow({ where: { id: c.callerId } });
       if (caller.sparks < rate) return { c, paid: false };
       // Average cost: these Sparks are worth their share of what the caller paid for the balance.
       const value = caller.sparks === rate ? caller.sparkPaise : Math.floor((caller.sparkPaise * rate) / caller.sparks);
@@ -116,7 +172,7 @@ export class CallsService implements OnModuleDestroy {
       await tx.user.update({ where: { id: c.callerId }, data: { sparks: { decrement: rate }, sparkPaise: { decrement: value } } });
       await tx.user.update({ where: { id: c.calleeId }, data: { earningsPaise: { increment: s.earner } } });
       await tx.call.update({ where: { id: callId }, data: {
-        sparks: { increment: rate }, valuePaise: { increment: value }, earnerPaise: { increment: s.earner },
+        paidUntil: new Date(Date.now() + MINUTE), sparks: { increment: rate }, valuePaise: { increment: value }, earnerPaise: { increment: s.earner },
         platformPaise: { increment: s.platform }, runningPaise: { increment: s.running }, profitPaise: { increment: s.profit },
       } });
       return { c, paid: true };
@@ -124,7 +180,7 @@ export class CallsService implements OnModuleDestroy {
     if (!r) return false;
     if (!r.paid) { await this.finish(callId, 'MISSED', true, 'NO_SPARKS'); return false; }
     for (const id of [r.c.callerId, r.c.calleeId]) this.realtime.toUser(id, 'account:updated', {});
-    this.timers.set(callId, setTimeout(() => void this.chargeMinute(callId), 60_000));
+    this.timers.set(callId, setTimeout(() => void this.nextMinute(callId).catch((e: Error) => this.log.error(`Call ${callId} not charged: ${e.message}`)), MINUTE));
     return true;
   }
 
@@ -162,21 +218,44 @@ export class CallsService implements OnModuleDestroy {
   /**
    * `ifRinging`: the status applies only to a call nobody answered; answered calls just end.
    * Paid calls are already charged for every minute that started, so ending charges nothing.
+   * `endedAt` is earlier than now for a call that turns out to have been lost.
    */
-  async finish(callId: string, status: 'MISSED' | 'DECLINED', ifRinging = false, reason?: 'NO_SPARKS') {
+  async finish(callId: string, status: 'MISSED' | 'DECLINED', ifRinging = false, reason?: 'NO_SPARKS', endedAt = new Date()) {
     clearTimeout(this.timers.get(callId)); this.timers.delete(callId);
     const ended = await this.db.$transaction(async (tx) => {
       const c = await tx.call.findUnique({ where: { id: callId } });
       if (!c || c.endedAt) return null;
       await lock(tx, `plan:${c.callerId}`);
       const next = ifRinging && c.status !== 'RINGING' ? c.status : status;
-      const n = await tx.call.updateMany({ where: { id: callId, endedAt: null }, data: { status: next, endedAt: new Date() } });
+      const n = await tx.call.updateMany({ where: { id: callId, endedAt: null }, data: { status: next, endedAt } });
       if (!n.count) return null;
       return { c, next };
     });
     if (!ended) return;
     const { c, next } = ended;
     for (const id of [c.callerId, c.calleeId]) this.realtime.toUser(id, 'call:ended', { callId, status: next, ...(reason ? { reason } : {}) });
+  }
+
+  /**
+   * Ends every open call someone is on (or only those with `otherId`), inside the transaction of a
+   * ban, a block or an account deletion. Takes the callers' locks, so call it before changing any
+   * user, and nothing is charged afterwards. Pass the result to `announceEnded` once committed.
+   */
+  async endOpen(tx: Tx, userId: string, otherId?: string): Promise<Call[]> {
+    const where = { endedAt: null, OR: [{ callerId: userId, calleeId: otherId }, { callerId: otherId, calleeId: userId }] };
+    const open = await tx.call.findMany({ where });
+    for (const id of [...new Set(open.map((c) => c.callerId))].sort()) await lock(tx, `plan:${id}`);
+    const ids = open.map((c) => c.id), endedAt = new Date();
+    await tx.call.updateMany({ where: { id: { in: ids }, endedAt: null, status: 'RINGING' }, data: { status: 'MISSED', endedAt } });
+    await tx.call.updateMany({ where: { id: { in: ids }, endedAt: null }, data: { endedAt } });
+    return tx.call.findMany({ where: { id: { in: ids } } });
+  }
+
+  announceEnded(calls: Call[]) {
+    for (const c of calls) {
+      clearTimeout(this.timers.get(c.id)); this.timers.delete(c.id);
+      for (const id of [c.callerId, c.calleeId]) this.realtime.toUser(id, 'call:ended', { callId: c.id, status: c.status });
+    }
   }
 
   /** `talk`: only Calling-area calls; otherwise only dating calls. */

@@ -52,12 +52,13 @@ export class TalkService {
 
   async earnings(userId: string): Promise<Earnings> {
     const u = await this.db.user.findUniqueOrThrow({ where: { id: userId } });
-    const [payouts, total, tds] = await Promise.all([
+    const [payouts, sums, total, tds] = await Promise.all([
       this.db.payout.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: 30 }),
+      this.db.payout.groupBy({ by: ['status'], where: { userId }, _sum: { amountPaise: true } }),
       this.db.call.aggregate({ where: { calleeId: userId, talk: true }, _sum: { earnerPaise: true } }),
       tdsFor(this.db, userId, u.earningsPaise),
     ]);
-    const sum = (st: Payout['status']) => payouts.filter((p) => p.status === st).reduce((n, p) => n + p.amountPaise, 0);
+    const sum = (st: Payout['status']) => sums.find((s) => s.status === st)?._sum.amountPaise ?? 0;
     return {
       availablePaise: u.earningsPaise, requestedPaise: sum('REQUESTED') + sum('SENDING'), paidPaise: sum('PAID'), totalPaise: total._sum.earnerPaise ?? 0,
       minPayoutPaise: MIN_PAYOUT_INR * 100, payouts: payouts.map(payoutInfo), tds: tds.info,

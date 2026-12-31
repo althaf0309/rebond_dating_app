@@ -786,6 +786,58 @@ describe('calling area', () => {
     await call('post', `/calls/${c.id}/end`, a.token).expect(204);
     sa.disconnect(); sb.disconnect();
   });
+  /** An answered paid voice call; the caller had 20 Sparks and paid 2 for the first minute. */
+  const paidCall = async () => {
+    const a = await person(), b = await person({ gender: 'MAN' });
+    await db.user.update({ where: { id: b.id }, data: { kycAt: new Date(), talkAvailable: true, avatarId: randomUUID(), avatarStatus: 'READY' } });
+    await db.user.update({ where: { id: a.id }, data: { sparks: 20, sparkPaise: 5700 } });
+    const c = (await call('post', '/calls', a.token, { userId: b.id, video: false, talk: true }).expect(201)).body as CallInfo;
+    await call('post', `/calls/${c.id}/answer`, b.token).expect(204);
+    return { a, b, id: c.id, sparks: async () => (await db.user.findUniqueOrThrow({ where: { id: a.id } })).sparks };
+  };
+  const ago = (s: number) => new Date(Date.now() - s * 1000);
+  test('after a restart, connected calls are charged again, once, and only for the minute that starts', async () => {
+    const { a, b, id, sparks } = await paidCall(), calls = app.get(CallsService);
+    expect(await sparks()).toBe(18);
+    // Paid for the current minute: a sweep leaves it alone.
+    await calls.sweep();
+    expect(await sparks()).toBe(18);
+    // The server was down for five minutes, and one app has said the call is still on.
+    await db.call.update({ where: { id }, data: { paidUntil: ago(300), answeredAt: ago(360) } });
+    await call('post', `/calls/${id}/alive`, b.token).expect(204);
+    // Two servers sweeping at once charge it once.
+    await Promise.all([calls.sweep(), calls.sweep(), calls.nextMinute(id)]);
+    expect(await sparks()).toBe(16);
+    const row = await db.call.findUniqueOrThrow({ where: { id } });
+    expect(row.endedAt).toBeNull();
+    expect(+row.paidUntil!).toBeGreaterThan(Date.now() + 50_000);
+    await call('post', `/calls/${id}/alive`, (await person()).token).expect(404);
+    await call('post', `/calls/${id}/end`, a.token).expect(204);
+    // An app that missed the end is told when it next reports.
+    expect((await call('post', `/calls/${id}/alive`, b.token).expect(409)).body.code).toBe('CALL_ENDED');
+  });
+  test('a paid call that never connected, or that both apps left, is ended and not charged again', async () => {
+    const never = await paidCall(), calls = app.get(CallsService);
+    expect(await calls.nextMinute(never.id)).toBe(false);
+    expect(await never.sparks()).toBe(18);
+    expect(await db.call.findUniqueOrThrow({ where: { id: never.id } })).toMatchObject({ status: 'ANSWERED', sparks: 2, endedAt: expect.any(Date) });
+
+    const left = await paidCall(), last = ago(200);
+    await db.call.update({ where: { id: left.id }, data: { paidUntil: ago(150), aliveAt: last } });
+    await calls.sweep();
+    expect(await left.sparks()).toBe(18);
+    // It ended when it was last heard of, not when it was noticed.
+    expect((await db.call.findUniqueOrThrow({ where: { id: left.id } })).endedAt).toEqual(last);
+  });
+  test('after a restart, a ring nobody answered becomes a missed call', async () => {
+    const { a, b } = await matched();
+    const c = (await call('post', '/calls', a.token, { userId: b.id, video: false }).expect(201)).body as CallInfo;
+    await app.get(CallsService).sweep();
+    expect((await db.call.findUniqueOrThrow({ where: { id: c.id } })).status).toBe('RINGING');
+    await db.call.update({ where: { id: c.id }, data: { createdAt: ago(120) } });
+    await app.get(CallsService).sweep();
+    expect(await db.call.findUniqueOrThrow({ where: { id: c.id } })).toMatchObject({ status: 'MISSED', endedAt: expect.any(Date) });
+  });
   test('opt in to be called; paid calls need Sparks and no match, and are charged per started minute', async () => {
     const a = await person(), b = await person({ gender: 'MAN' }), c = await person();
     const start = (u: U, to: U) => call('post', '/calls', u.token, { userId: to.id, video: false, talk: true });
@@ -859,6 +911,14 @@ describe('calling area', () => {
 });
 
 describe('earnings', () => {
+  test('totals count every payout, not only the ones listed', async () => {
+    const u = await person();
+    await db.payout.createMany({ data: Array.from({ length: 35 }, () => ({ userId: u.id, amountPaise: 10_000, tdsYear: '2026-27', upiId: 'a@okaxis', status: 'PAID' as const })) });
+    await db.payout.createMany({ data: [{ userId: u.id, amountPaise: 700, tdsYear: '2026-27', upiId: 'a@okaxis', status: 'SENDING' }, { userId: u.id, amountPaise: 50, tdsYear: '2026-27', upiId: 'a@okaxis', status: 'FAILED' }] });
+    const e = (await call('get', '/talk/earnings', u.token).expect(200)).body as Earnings;
+    expect(e).toMatchObject({ paidPaise: 350_000, requestedPaise: 700 });
+    expect(e.payouts).toHaveLength(30);
+  });
   test('people withdraw what they earned by UPI, from ₹100, one request at a time', async () => {
     const u = await person();
     await db.user.update({ where: { id: u.id }, data: { earningsPaise: 9999, kycAt: new Date() } });

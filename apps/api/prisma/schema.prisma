@@ -536,6 +536,10 @@ model Call {
   createdAt     DateTime   @default(now()) @map("created_at")
   answeredAt    DateTime?  @map("answered_at")
   endedAt       DateTime?  @map("ended_at")
+  /// Paid calls: when the last minute paid for runs out, so another process can take over the metering.
+  paidUntil     DateTime?  @map("paid_until")
+  /// When either app last said the two are connected (POST /calls/:id/alive).
+  aliveAt       DateTime?  @map("alive_at")
   /// Calling area call, paid by the caller in Sparks; `sparks` is what it cost.
   talk          Boolean    @default(false)
   sparks        Int        @default(0)
@@ -548,6 +552,7 @@ model Call {
 
   @@index([callerId, createdAt])
   @@index([calleeId, createdAt])
+  @@index([endedAt])
   @@map("calls")
 }
 
