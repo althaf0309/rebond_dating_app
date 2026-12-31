@@ -1,0 +1,25 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.callguard'
+version = '0.1.0'
+
+android {
+  namespace "expo.modules.callguard"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+  // MediaPipe maps the models straight from the APK, so they must stay uncompressed.
+  androidResources {
+    noCompress 'tflite'
+  }
+}
+
+dependencies {
+  // The video-effect hooks (ProcessorProvider) and org.webrtc, which it exposes as an api dependency.
+  implementation project(':react-native-webrtc')
+  implementation 'com.google.mediapipe:tasks-vision:1.5.0'
+}

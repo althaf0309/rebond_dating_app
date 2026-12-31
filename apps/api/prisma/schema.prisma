@@ -1,0 +1,661 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserStatus {
+  ACTIVE
+  UNDERAGE
+  BANNED
+  DELETED
+}
+
+enum Plan {
+  FREE
+  STANDARD
+  PREMIUM
+  PLATINUM
+  ELITE
+}
+
+enum Gender {
+  WOMAN
+  MAN
+  NONBINARY
+}
+
+enum LikeTarget {
+  PHOTO
+  PROMPT
+}
+
+enum RoomType {
+  DATING
+  /// Two duos who liked each other: four people.
+  DUO
+  /// A private room someone made and invited their matches to.
+  GROUP
+  /// Calling area: a private chat between two people, no match needed. Calls here cost Sparks.
+  TALK
+}
+
+/// NONE: never asked. PENDING: being drawn. FAILED: the last try failed (an older avatar may remain).
+enum AvatarStatus {
+  NONE
+  PENDING
+  READY
+  FAILED
+}
+
+enum MessageKind {
+  TEXT
+  PHOTO
+  VOICE
+  /// A suggested date: meta holds { place, at, status }.
+  DATE
+}
+
+enum InviteStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+}
+
+enum CallStatus {
+  RINGING
+  ANSWERED
+  MISSED
+  DECLINED
+}
+
+enum OrderStatus {
+  CREATED
+  PAID
+  FAILED
+}
+
+enum ReportStatus {
+  OPEN
+  DISMISSED
+  ACTIONED
+}
+
+enum ReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum VerificationStatus {
+  /// Pose issued, selfie not sent yet.
+  STARTED
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// OWNER can do everything and is the only role that adds, changes or removes staff.
+enum AdminRole {
+  MODERATOR
+  ADMIN
+  OWNER
+}
+
+model User {
+  id              String         @id @default(uuid()) @db.Uuid
+  /// Null once the account is deleted.
+  phone           String?        @unique
+  status          UserStatus     @default(ACTIVE)
+  plan            Plan           @default(FREE)
+  createdAt       DateTime       @default(now()) @map("created_at")
+  lastActiveAt    DateTime       @default(now()) @map("last_active_at")
+  /// Set when a moderator confirms a live selfie matches the photos.
+  verifiedAt      DateTime?      @map("verified_at")
+  /// Null with a paid plan means it was granted without an end (demo accounts, staff).
+  planExpiresAt   DateTime?      @map("plan_expires_at")
+  boostUntil      DateTime?      @map("boost_until")
+  boosts          Int            @default(0)
+  bouquets        Int            @default(0)
+  /// When this person is happy to take calls from matches.
+  callsFrom       DateTime?      @map("calls_from")
+  callsUntil      DateTime?      @map("calls_until")
+  /// Free weekly boosts from the plan: how many were used in the week starting `freeBoostWeek`.
+  freeBoostsUsed  Int            @default(0) @map("free_boosts_used")
+  freeBoostWeek   DateTime?      @map("free_boost_week")
+  /// Calling area. Sparks pay for calls there; only people with talkAvailable can be called.
+  sparks          Int            @default(0)
+  talkAvailable   Boolean        @default(false) @map("talk_available")
+  /// What the unspent Sparks were bought for, in paise, so each spent Spark has a rupee value (average cost).
+  sparkPaise      Int            @default(0) @map("spark_paise")
+  /// Earned from answering Calling-area calls and not yet requested as a payout, in paise.
+  earningsPaise   Int            @default(0) @map("earnings_paise")
+  /// KYC approved (PAN checked by an administrator). Needed to take calls and to withdraw.
+  kycAt           DateTime?      @map("kyc_at")
+  /// Calling area: an illustrated avatar made from the main photo, with consent. Real photos are never shown there.
+  avatarId        String?        @map("avatar_id") @db.Uuid
+  avatarStatus    AvatarStatus   @default(NONE) @map("avatar_status")
+  avatarConsentAt DateTime?      @map("avatar_consent_at")
+  avatarAt        DateTime?      @map("avatar_at")
+  sessions        Session[]
+  profile         Profile?
+  preferences     Preference?
+  settings        Settings?
+  photos          Photo[]
+  prompts         PromptAnswer[]
+  memberships     RoomMember[]
+  verifications   Verification[]
+  kycChecks       KycCheck[]
+
+  @@map("users")
+}
+
+model OtpRequest {
+  id        String    @id @default(uuid()) @db.Uuid
+  phone     String
+  codeHash  String    @map("code_hash")
+  attempts  Int       @default(0)
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  @@index([phone, createdAt])
+  @@map("otp_requests")
+}
+
+model Session {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @map("user_id") @db.Uuid
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshHash  String    @unique @map("refresh_hash")
+  /// The token replaced by the last rotation. Seeing it again means theft, so the session is revoked.
+  previousHash String?   @unique @map("previous_hash")
+  expiresAt    DateTime  @map("expires_at")
+  revokedAt    DateTime? @map("revoked_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+/// Fields are nullable because onboarding saves step by step.
+model Profile {
+  userId             String                                 @id @map("user_id") @db.Uuid
+  user               User                                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name               String?
+  dateOfBirth        DateTime?                              @map("date_of_birth") @db.Date
+  gender             Gender?
+  bio                String                                 @default("")
+  districtId         String?                                @map("district_id")
+  /// District centre, written by ProfilesService whenever districtId changes.
+  location           Unsupported("geography(Point, 4326)")?
+  intention          String?
+  languages          String[]
+  interests          String[]
+  discoverable       Boolean                                @default(true)
+  /// "About you" answers, all optional. Ids come from the shared catalog.
+  heightCm           Int?                                   @map("height_cm")
+  work               String?
+  education          String?
+  relationshipType   String?                                @map("relationship_type")
+  children           String?
+  familyPlans        String?                                @map("family_plans")
+  drinking           String?
+  smoking            String?
+  /// Sensitive personal data: saved only after the person consents (sensitiveConsentAt).
+  religion           String?
+  politics           String?
+  /// More about you: { detail key: option id } from the shared DETAILS catalog.
+  details            Json                                   @default("{}")
+  sensitiveConsentAt DateTime?                              @map("sensitive_consent_at")
+
+  @@map("profiles")
+}
+
+model Preference {
+  userId        String   @id @map("user_id") @db.Uuid
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  interestedIn  Gender[] @map("interested_in")
+  minAge        Int      @map("min_age")
+  maxAge        Int      @map("max_age")
+  maxDistanceKm Int      @map("max_distance_km")
+  /// filtersSchema from @app/shared: { [field]: { values, dealbreaker } }, plus height { min, max, dealbreaker }.
+  filters       Json     @default("{}")
+
+  @@map("preferences")
+}
+
+/// One row per person once they change a setting; a missing row means the defaults.
+model Settings {
+  userId         String   @id @map("user_id") @db.Uuid
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  showLastActive Boolean  @default(true) @map("show_last_active")
+  readReceipts   Boolean  @default(true) @map("read_receipts")
+  /// Hides likes whose comment uses abusive words.
+  commentFilter  Boolean  @default(true) @map("comment_filter")
+  /// Hides likes whose comment contains any of these (lower case).
+  hiddenWords    String[] @default([]) @map("hidden_words")
+  notifyLikes    Boolean  @default(true) @map("notify_likes")
+  notifyMatches  Boolean  @default(true) @map("notify_matches")
+  notifyMessages Boolean  @default(true) @map("notify_messages")
+
+  @@map("settings")
+}
+
+model Photo {
+  id           String       @id @default(uuid()) @db.Uuid
+  userId       String       @map("user_id") @db.Uuid
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  position     Int
+  /// Only APPROVED photos are ever shown to other people.
+  status       ReviewStatus @default(PENDING)
+  rejectReason String?      @map("reject_reason")
+  createdAt    DateTime     @default(now()) @map("created_at")
+
+  @@index([userId, position])
+  @@index([status, createdAt])
+  @@map("photos")
+}
+
+model PromptAnswer {
+  id       String @id @default(uuid()) @db.Uuid
+  userId   String @map("user_id") @db.Uuid
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  promptId String @map("prompt_id")
+  answer   String
+  position Int
+
+  @@unique([userId, promptId])
+  @@map("prompt_answers")
+}
+
+model Like {
+  /// Sent with a bouquet: shown first, and visible even on the free plan.
+  bouquet       Boolean    @default(false)
+  id            String     @id @default(uuid()) @db.Uuid
+  fromId        String     @map("from_id") @db.Uuid
+  toId          String     @map("to_id") @db.Uuid
+  targetType    LikeTarget @map("target_type")
+  targetId      String     @map("target_id") @db.Uuid
+  comment       String?
+  /// False for liking someone back, which is always free.
+  countsToLimit Boolean    @default(true) @map("counts_to_limit")
+  /// When the person got the bouquet animation (null: not shown yet, so it plays next time).
+  bouquetSeenAt DateTime?  @map("bouquet_seen_at")
+  createdAt     DateTime   @default(now()) @map("created_at")
+
+  @@unique([fromId, toId])
+  @@index([toId, createdAt])
+  @@index([fromId, createdAt])
+  @@map("likes")
+}
+
+model Pass {
+  fromId    String   @map("from_id") @db.Uuid
+  toId      String   @map("to_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([fromId, toId])
+  @@map("passes")
+}
+
+/// userAId is always the smaller id, so a pair can only match once.
+model Match {
+  id        String    @id @default(uuid()) @db.Uuid
+  userAId   String    @map("user_a_id") @db.Uuid
+  userBId   String    @map("user_b_id") @db.Uuid
+  roomId    String    @unique @map("room_id") @db.Uuid
+  room      Room      @relation(fields: [roomId], references: [id])
+  createdAt DateTime  @default(now()) @map("created_at")
+  endedAt   DateTime? @map("ended_at")
+
+  @@unique([userAId, userBId])
+  @@index([userBId])
+  @@map("matches")
+}
+
+model Room {
+  id        String       @id @default(uuid()) @db.Uuid
+  type      RoomType
+  createdAt DateTime     @default(now()) @map("created_at")
+  closedAt  DateTime?    @map("closed_at")
+  /// GROUP rooms only.
+  name      String?
+  ownerId   String?      @map("owner_id") @db.Uuid
+  members   RoomMember[]
+  messages  Message[]
+  match     Match?
+  duoMatch  DuoMatch?
+  invites   RoomInvite[]
+  calls     Call[]
+
+  @@map("rooms")
+}
+
+model RoomMember {
+  roomId     String    @map("room_id") @db.Uuid
+  room       Room      @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId     String    @map("user_id") @db.Uuid
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lastReadAt DateTime? @map("last_read_at")
+  /// Hidden from this person's chat list until they unhide it.
+  hiddenAt   DateTime? @map("hidden_at")
+
+  @@id([roomId, userId])
+  @@index([userId])
+  @@map("room_members")
+}
+
+model Message {
+  id         String        @id @default(uuid()) @db.Uuid
+  roomId     String        @map("room_id") @db.Uuid
+  room       Room          @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  senderId   String        @map("sender_id") @db.Uuid
+  clientId   String        @map("client_id") @db.Uuid
+  kind       MessageKind   @default(TEXT)
+  /// Text, or a photo caption; empty for voice notes.
+  body       String        @default("")
+  /// PHOTO and VOICE: the file in MediaStore.
+  mediaId    String?       @map("media_id") @db.Uuid
+  durationMs Int?          @map("duration_ms")
+  meta       Json?
+  createdAt  DateTime      @default(now()) @map("created_at")
+  checkins   DateCheckin[]
+
+  @@unique([senderId, clientId])
+  @@index([roomId, createdAt, id])
+  @@map("messages")
+}
+
+model Block {
+  blockerId String   @map("blocker_id") @db.Uuid
+  blockedId String   @map("blocked_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("blocks")
+}
+
+model Report {
+  id         String       @id @default(uuid()) @db.Uuid
+  reporterId String       @map("reporter_id") @db.Uuid
+  reportedId String       @map("reported_id") @db.Uuid
+  reason     String
+  details    String?
+  /// Copy of the profile text and recent messages, so evidence survives account deletion.
+  evidence   Json
+  status     ReportStatus @default(OPEN)
+  createdAt  DateTime     @default(now()) @map("created_at")
+  resolvedAt DateTime?    @map("resolved_at")
+  resolvedBy String?      @map("resolved_by") @db.Uuid
+  note       String?
+
+  @@index([status, createdAt])
+  @@index([reportedId])
+  @@map("reports")
+}
+
+/// The selfie file is stored under this id and deleted as soon as it is reviewed.
+model Verification {
+  id           String             @id @default(uuid()) @db.Uuid
+  userId       String             @map("user_id") @db.Uuid
+  user         User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  pose         String
+  status       VerificationStatus @default(STARTED)
+  rejectReason String?            @map("reject_reason")
+  createdAt    DateTime           @default(now()) @map("created_at")
+  reviewedAt   DateTime?          @map("reviewed_at")
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@map("verifications")
+}
+
+model AdminUser {
+  id           String         @id @default(uuid()) @db.Uuid
+  email        String         @unique
+  name         String
+  passwordHash String         @map("password_hash")
+  totpSecret   String         @map("totp_secret")
+  /// Last accepted time step, so a sign-in code cannot be used twice.
+  lastTotpStep Int            @default(0) @map("last_totp_step")
+  role         AdminRole
+  disabledAt   DateTime?      @map("disabled_at")
+  createdAt    DateTime       @default(now()) @map("created_at")
+  lastLoginAt  DateTime?      @map("last_login_at")
+  sessions     AdminSession[]
+
+  @@map("admin_users")
+}
+
+model AdminSession {
+  id        String    @id @default(uuid()) @db.Uuid
+  adminId   String    @map("admin_id") @db.Uuid
+  admin     AdminUser @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+
+  @@map("admin_sessions")
+}
+
+/// Append-only. Written in the same transaction as the action it records.
+model AuditLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  adminId   String   @map("admin_id") @db.Uuid
+  action    String
+  targetId  String   @map("target_id") @db.Uuid
+  details   Json     @default("{}")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@index([targetId])
+  @@map("audit_logs")
+}
+
+/// "Did you meet?" answers after a date. Private: never shown to the other person.
+model DateCheckin {
+  messageId String   @map("message_id") @db.Uuid
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id") @db.Uuid
+  met       Boolean
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([messageId, userId])
+  @@map("date_checkins")
+}
+
+model RoomInvite {
+  id        String       @id @default(uuid()) @db.Uuid
+  roomId    String       @map("room_id") @db.Uuid
+  room      Room         @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  fromId    String       @map("from_id") @db.Uuid
+  toId      String       @map("to_id") @db.Uuid
+  status    InviteStatus @default(PENDING)
+  createdAt DateTime     @default(now()) @map("created_at")
+
+  @@unique([roomId, toId])
+  @@index([toId, status])
+  @@map("room_invites")
+}
+
+/// Two friends who teamed up to meet another pair. userAId < userBId.
+model Duo {
+  id        String    @id @default(uuid()) @db.Uuid
+  userAId   String    @map("user_a_id") @db.Uuid
+  userBId   String    @map("user_b_id") @db.Uuid
+  /// A line about the pair, shown to other duos.
+  line      String    @default("")
+  createdAt DateTime  @default(now()) @map("created_at")
+  endedAt   DateTime? @map("ended_at")
+
+  @@index([userAId])
+  @@index([userBId])
+  @@map("duos")
+}
+
+model DuoLike {
+  fromDuoId String   @map("from_duo_id") @db.Uuid
+  toDuoId   String   @map("to_duo_id") @db.Uuid
+  likedById String   @map("liked_by_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([fromDuoId, toDuoId])
+  @@index([toDuoId])
+  @@map("duo_likes")
+}
+
+/// duoAId < duoBId.
+model DuoMatch {
+  id        String   @id @default(uuid()) @db.Uuid
+  duoAId    String   @map("duo_a_id") @db.Uuid
+  duoBId    String   @map("duo_b_id") @db.Uuid
+  roomId    String   @unique @map("room_id") @db.Uuid
+  room      Room     @relation(fields: [roomId], references: [id])
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([duoAId, duoBId])
+  @@map("duo_matches")
+}
+
+/// One-to-one voice or video call between two matched people.
+model Call {
+  id            String     @id @default(uuid()) @db.Uuid
+  roomId        String     @map("room_id") @db.Uuid
+  room          Room       @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  callerId      String     @map("caller_id") @db.Uuid
+  calleeId      String     @map("callee_id") @db.Uuid
+  /// False once a video call dropped to voice (see videoOffAt); later minutes are charged as voice.
+  video         Boolean
+  /// When the video part ended because someone's camera stayed blocked by the face check.
+  videoOffAt    DateTime?  @map("video_off_at")
+  status        CallStatus @default(RINGING)
+  createdAt     DateTime   @default(now()) @map("created_at")
+  answeredAt    DateTime?  @map("answered_at")
+  endedAt       DateTime?  @map("ended_at")
+  /// Calling area call, paid by the caller in Sparks; `sparks` is what it cost.
+  talk          Boolean    @default(false)
+  sparks        Int        @default(0)
+  /// Rupee value of those Sparks, in paise, and how it was split (see REVENUE_SPLIT).
+  valuePaise    Int        @default(0) @map("value_paise")
+  earnerPaise   Int        @default(0) @map("earner_paise")
+  platformPaise Int        @default(0) @map("platform_paise")
+  runningPaise  Int        @default(0) @map("running_paise")
+  profitPaise   Int        @default(0) @map("profit_paise")
+
+  @@index([callerId, createdAt])
+  @@index([calleeId, createdAt])
+  @@map("calls")
+}
+
+/// One KYC attempt; the latest one is the person's state. The id also names the PAN card photo,
+/// which is deleted once an administrator decides. The PAN is stored encrypted (AES-256-GCM)
+/// with only its last 4 characters in the clear; panHash (an HMAC) finds the same PAN on other
+/// accounts without decrypting anything.
+model KycCheck {
+  id             String       @id @default(uuid()) @db.Uuid
+  userId         String       @map("user_id") @db.Uuid
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status         ReviewStatus @default(PENDING)
+  panEnc         String       @map("pan_enc")
+  panHash        String       @map("pan_hash")
+  panLast4       String       @map("pan_last4")
+  /// As printed on the card, in capitals.
+  name           String
+  rejectReason   String?      @map("reject_reason")
+  /// Null when rejected automatically (the PAN check found no valid PAN).
+  adminId        String?      @map("admin_id") @db.Uuid
+  createdAt      DateTime     @default(now()) @map("created_at")
+  reviewedAt     DateTime?    @map("reviewed_at")
+  /// The automatic PAN check (Cashfree), when it ran. checkError says why it could not be done.
+  /// checkAadhaar: Y linked, R not linked (the PAN is inoperative), NA not applicable.
+  checkedAt      DateTime?    @map("checked_at")
+  checkRef       String?      @map("check_ref")
+  checkPanStatus String?      @map("check_pan_status")
+  checkName      String?      @map("check_name")
+  checkNameMatch String?      @map("check_name_match")
+  checkNameScore Float?       @map("check_name_score")
+  checkAadhaar   String?      @map("check_aadhaar")
+  checkError     String?      @map("check_error")
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([panHash])
+  @@map("kyc_checks")
+}
+
+enum PayoutStatus {
+  /// Waiting for an administrator: no RazorpayX, a first payout, or over the automatic limit.
+  REQUESTED
+  /// Sent to RazorpayX, not yet credited.
+  SENDING
+  PAID
+  /// Turned down by an administrator; the amount went back to their earnings.
+  REJECTED
+  /// RazorpayX could not pay it (or reversed it); the amount went back to their earnings.
+  FAILED
+}
+
+/// Earnings someone asked to withdraw. The amount leaves their earnings when they ask. RazorpayX
+/// sends it by UPI (automatically, or when an administrator approves it), or an administrator
+/// pays it by hand. Rejected or failed payouts give the amount back.
+model Payout {
+  id               String       @id @default(uuid()) @db.Uuid
+  userId           String       @map("user_id") @db.Uuid
+  /// What left their earnings. Of it, tdsPaise is tax deducted at source; the rest is sent to them.
+  amountPaise      Int          @map("amount_paise")
+  tdsPaise         Int          @default(0) @map("tds_paise")
+  /// The rate this payout's TDS was worked out at, in basis points (0 below the threshold).
+  tdsRateBps       Int          @default(0) @map("tds_rate_bps")
+  /// Indian financial year of the deduction (April to March, IST), like "2026-27".
+  tdsYear          String       @map("tds_year")
+  upiId            String       @map("upi_id")
+  status           PayoutStatus @default(REQUESTED)
+  /// The UPI transaction reference (UTR) when paid, or the reason when rejected or failed.
+  reference        String?
+  /// RazorpayX payout id (pout_...) and its last status, when sent through RazorpayX.
+  providerPayoutId String?      @unique @map("provider_payout_id")
+  providerStatus   String?      @map("provider_status")
+  sentAt           DateTime?    @map("sent_at")
+  adminId          String?      @map("admin_id") @db.Uuid
+  createdAt        DateTime     @default(now()) @map("created_at")
+  decidedAt        DateTime?    @map("decided_at")
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@index([userId, tdsYear])
+  @@index([createdAt])
+  @@map("payouts")
+}
+
+/// A purchase. Fulfilled exactly once, when status moves from CREATED to PAID.
+model Order {
+  id                String      @id @default(uuid()) @db.Uuid
+  userId            String      @map("user_id") @db.Uuid
+  sku               String
+  amountInr         Int         @map("amount_inr")
+  provider          String
+  providerOrderId   String?     @unique @map("provider_order_id")
+  providerPaymentId String?     @map("provider_payment_id")
+  status            OrderStatus @default(CREATED)
+  createdAt         DateTime    @default(now()) @map("created_at")
+  paidAt            DateTime?   @map("paid_at")
+
+  @@index([userId, createdAt])
+  @@map("orders")
+}
+
+/// Prices an owner changed on the dashboard, in whole rupees including GST. An item with no row
+/// sells at its catalog default (SKUS in packages/shared); setting it back to the default deletes
+/// the row. Orders keep the amount they were made at, so changes never touch a checkout under way.
+model Price {
+  sku       String   @id
+  priceInr  Int      @map("price_inr")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  updatedBy String   @map("updated_by") @db.Uuid
+
+  @@map("prices")
+}

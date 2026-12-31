@@ -1,0 +1,63 @@
+{
+  "expo": {
+    "name": "Dating App",
+    "slug": "dating-app",
+    "scheme": "datingapp",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": false,
+      "infoPlist": {
+        "UIBackgroundModes": [
+          "audio"
+        ]
+      }
+    },
+    "android": {
+      "package": "com.datingapp.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#15121E",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW"
+      ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-font",
+      "expo-image",
+      "expo-secure-store",
+      "expo-localization",
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Used for your verification selfie, photos in chat and video calls with your matches.",
+          "microphonePermission": "Used for voice notes and calls with your matches."
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Used for voice notes and calls with your matches."
+        }
+      ],
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "cameraPermission": "Used for your verification selfie, photos in chat and video calls with your matches.",
+          "microphonePermission": "Used for voice notes and calls with your matches."
+        }
+      ],
+      "expo-web-browser"
+    ],
+    "backgroundColor": "#15121E"
+  }
+}

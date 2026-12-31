@@ -1,0 +1,22 @@
+{
+  "name": "dating-app",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "infra": "docker compose -f infrastructure/docker-compose.yml up -d --wait",
+    "infra:stop": "docker compose -f infrastructure/docker-compose.yml stop",
+    "build:shared": "npm run build -w @app/shared",
+    "db:migrate": "npm run db:migrate -w @app/api",
+    "seed": "npm run seed -w @app/api",
+    "api": "npm run build:shared && npm run dev -w @app/api",
+    "mobile": "npm run build:shared && npm run start -w @app/mobile",
+    "web": "npm run build:shared && npm run web -w @app/mobile",
+    "test": "npm run build:shared && npm test -w @app/api",
+    "typecheck": "npm run build:shared && npm run typecheck -w @app/api && npm run typecheck -w @app/mobile && npm run typecheck -w @app/admin",
+    "admin": "npm run build:shared && npm run dev -w @app/admin",
+    "admin:create": "npm run build:shared && npm run admin:create -w @app/api --"
+  }
+}
