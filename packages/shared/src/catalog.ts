@@ -361,4 +361,6 @@ export const LIMITS = {
   avatarsPerDay: 3,
   /** A video call drops to voice when someone's camera stays blocked by the face check this long. */
   videoBlockedSeconds: 30,
+  /** How often an app on a connected call tells the server so. Paid calls that go quiet are ended. */
+  callAliveSeconds: 20,
 } as const;

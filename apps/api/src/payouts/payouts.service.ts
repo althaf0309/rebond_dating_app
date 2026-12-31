@@ -3,6 +3,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { fail, lock, PrismaService, safeEqual } from '../common';
 import { config } from '../config';
 import { RealtimeGateway } from '../realtime.gateway';
+import { dropUnneededPan } from '../tds/tds';
 
 const API = 'https://api.razorpay.com/v1';
 const keyId = () => config.RAZORPAYX_KEY_ID ?? config.RAZORPAY_KEY_ID;
@@ -117,6 +118,7 @@ export class PayoutsService implements OnModuleInit, OnModuleDestroy {
         const n = await tx.payout.updateMany({ where: { id: payoutId, status: { in: ['SENDING', 'PAID'] } }, data: { ...ids, status: 'FAILED', reference: why.slice(0, 120), decidedAt: new Date() } });
         if (!n.count) return null;
         await tx.user.update({ where: { id: p.userId }, data: { earningsPaise: { increment: p.amountPaise } } });
+        await dropUnneededPan(tx, p.userId);
         this.log.warn(`Payout ${payoutId} ${x.status}: ${why}`);
         return p.userId;
       }

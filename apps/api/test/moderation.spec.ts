@@ -12,6 +12,7 @@ import request from 'supertest';
 import { currentStep, hashPassword, totp } from '../src/admin/admin-auth';
 import { AppModule } from '../src/app.module';
 import { AccessService } from '../src/auth/access.service';
+import { CallsService } from '../src/calls/calls.service';
 import { PrismaService } from '../src/common';
 import { setup } from '../src/setup';
 import { config } from '../src/config';
@@ -207,6 +208,45 @@ describe('reports', () => {
     expect(JSON.stringify(p)).not.toContain(b.phone);
     expect((await db.auditLog.findMany({ orderBy: { createdAt: 'asc' } })).map((x) => x.action)).toEqual(['REPORT_VIEWED', 'USER_BANNED', 'PROFILE_VIEWED']);
   });
+  test('a ban ends their calls, so nothing more is charged or earned', async () => {
+    const mod = await admin(), caller = await person('WOMAN'), host = await person('MAN');
+    await db.user.update({ where: { id: host.id }, data: { kycAt: new Date(), talkAvailable: true, avatarId: randomUUID(), avatarStatus: 'READY' } });
+    await db.user.update({ where: { id: caller.id }, data: { sparks: 20, sparkPaise: 5700 } });
+    const { id } = (await call('post', '/calls', caller, { userId: host.id, video: false, talk: true }).expect(201)).body as { id: string };
+    await call('post', `/calls/${id}/answer`, host).expect(204);
+    const earned = (await me(host)).earningsPaise;
+    expect(earned).toBeGreaterThan(0);
+    await call('post', `/admin/people/${host.id}/ban`, mod, { banned: true, note: 'spam' }).expect(204);
+    expect(await db.call.findUniqueOrThrow({ where: { id } })).toMatchObject({ status: 'ANSWERED', endedAt: expect.any(Date) });
+    expect(await app.get(CallsService).chargeMinute(id)).toBe(false);
+    expect((await me(caller)).sparks).toBe(18);
+    expect((await db.user.findUniqueOrThrow({ where: { id: host.id } })).earningsPaise).toBe(earned);
+    // The caller is free to call someone else, and hears that this call is over.
+    expect((await call('post', `/calls/${id}/alive`, caller).expect(409)).body.code).toBe('CALL_ENDED');
+  });
+  test('a ban or a deletion takes the person out of private rooms, which stay open for the others', async () => {
+    const mod = await admin(), { a, b, roomId } = await matched(), c = await person('MAN'), d = await person('MAN');
+    const room = (ownerId: string, ids: string[]) => db.room.create({ data: { type: 'GROUP', name: 'Film club', ownerId, members: { create: ids.map((userId) => ({ userId })) } } });
+    const joined = await room(a.id, [a.id, b.id, c.id]), owned = await room(b.id, [b.id, a.id, c.id]), alone = await room(b.id, [b.id]);
+    await db.roomInvite.create({ data: { roomId: owned.id, fromId: b.id, toId: d.id } });
+    const say = (id: string) => call('post', `/rooms/${id}/messages`, a, { clientId: randomUUID(), body: 'Still here' });
+    const now = (id: string) => db.room.findUniqueOrThrow({ where: { id }, include: { members: true } });
+    await call('post', `/admin/people/${b.id}/ban`, mod, { banned: true, note: 'spam' }).expect(204);
+    await say(joined.id).expect(201);
+    await say(owned.id).expect(201);
+    await say(roomId).expect(404); // the chat between the two still closes
+    expect((await now(joined.id)).members.map((m) => m.userId).sort()).toEqual([a.id, c.id].sort());
+    const next = await now(owned.id);
+    expect(next.closedAt).toBeNull();
+    expect([a.id, c.id]).toContain(next.ownerId);
+    expect((await now(alone.id)).closedAt).not.toBeNull();
+    expect(await db.roomInvite.count({ where: { fromId: b.id } })).toBe(0);
+    // Deleting the account does the same, and an owned room gets a new owner.
+    await db.room.update({ where: { id: owned.id }, data: { ownerId: c.id } });
+    await call('delete', '/account', c).expect(204);
+    expect(await now(owned.id)).toMatchObject({ closedAt: null, ownerId: a.id });
+    await say(owned.id).expect(201);
+  });
   test('dismissing leaves the person alone', async () => {
     const mod = await admin(), { a, b } = await matched();
     await call('post', '/reports', a, { userId: b.id, reason: 'OTHER', alsoBlock: false }).expect(204);
@@ -314,6 +354,24 @@ describe('kyc', () => {
     await db.payout.create({ data: { userId: q.id, amountPaise: 20000, tdsYear: financialYear(), upiId: 'q@okaxis', status: 'PAID' } });
     await call('delete', '/account', q).expect(204);
     expect(await db.kycCheck.findMany({ where: { userId: q.id }, select: { status: true } })).toEqual([{ status: 'APPROVED' }]);
+  });
+
+  test('the PAN also stays while a payout is on its way, and goes if that payout is turned down', async () => {
+    const boss = await admin('ADMIN');
+    const withPayout = async (pan: string) => {
+      const p = await verified('WOMAN');
+      await db.kycCheck.create({ data: { userId: p.id, status: 'APPROVED', panEnc: sealPan(pan), panHash: panHash(pan), panLast4: pan.slice(-4), name: 'ASHA' } });
+      await db.user.update({ where: { id: p.id }, data: { kycAt: new Date(), earningsPaise: 30000 } });
+      const payout = ((await call('post', '/talk/payouts', p, { upiId: 'asha@okaxis' }).expect(201)).body as Earnings).payouts[0];
+      await call('delete', '/account', p).expect(204);
+      return { userId: p.id, payoutId: payout.id };
+    };
+    const paid = await withPayout('ABCPE5555Z'), refused = await withPayout('ABCPE6666Z');
+    await call('post', `/admin/payouts/${paid.payoutId}`, boss, { action: 'PAID', reference: 'UTR42' }).expect(204);
+    expect(((await call('get', '/admin/tds', boss).expect(200)).body as AdminTds).entries.find((e) => e.userId === paid.userId)).toMatchObject({ pan: 'ABCPE5555Z', status: 'PAID' });
+    expect(await db.kycCheck.count({ where: { userId: refused.userId } })).toBe(1);
+    await call('post', `/admin/payouts/${refused.payoutId}`, boss, { action: 'REJECT', reference: 'Wrong UPI ID' }).expect(204);
+    expect(await db.kycCheck.count({ where: { userId: refused.userId } })).toBe(0);
   });
 
   describe('checked with Cashfree', () => {

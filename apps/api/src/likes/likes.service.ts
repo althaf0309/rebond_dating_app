@@ -217,12 +217,15 @@ export class LikesService {
     return match.roomId;
   }
 
-  /** Ends every match a person has, for a ban or account deletion. Returns who to notify. */
+  /**
+   * Ends every match a person has and closes their chats, for a ban or account deletion. Private
+   * rooms stay open for the others: see GroupsService.leaveAll. Returns who to notify.
+   */
   async endAllMatches(tx: Tx, userId: string) {
     const matches = await tx.match.findMany({ where: { endedAt: null, OR: [{ userAId: userId }, { userBId: userId }] } });
     const now = new Date();
     await tx.match.updateMany({ where: { id: { in: matches.map((m) => m.id) } }, data: { endedAt: now } });
-    await tx.room.updateMany({ where: { members: { some: { userId } }, closedAt: null }, data: { closedAt: now } });
+    await tx.room.updateMany({ where: { type: { not: 'GROUP' }, members: { some: { userId } }, closedAt: null }, data: { closedAt: now } });
     return matches.map((m) => ({ roomId: m.roomId, other: m.userAId === userId ? m.userBId : m.userAId }));
   }
 

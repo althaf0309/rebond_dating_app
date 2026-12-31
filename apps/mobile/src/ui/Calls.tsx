@@ -5,7 +5,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { useQueryClient } from '@tanstack/react-query';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LIMITS, sparksPerMinute, type CallInfo, type Person } from '@app/shared';
-import { api, mediaUrl } from '../lib/api';
+import { api, ApiError, mediaUrl } from '../lib/api';
 import { useMe, useSocket } from '../lib/data';
 import { useI18n } from '../lib/i18n';
 import { callsSupported, canSwitchSpeaker, canVideo, getMedia, type GuardReason, isMediaError, newPeer, setSpeaker, startCallAudio, stopCallAudio, Video, watchGuard } from '../lib/rtc';
@@ -31,48 +31,90 @@ export function CallProvider({ children }: { children: ReactNode }) {
   const [muted, setMuted] = useState(false), [cameraOff, setCameraOff] = useState(false), [speaker, setSpeakerOn] = useState(false);
   const [guard, setGuard] = useState<GuardReason | null>(null), [theirGuard, setTheirGuard] = useState<GuardReason | null>(null);
   const pc = useRef<RTCPeerConnection | null>(null), queued = useRef<RTCIceCandidateInit[]>([]), callRef = useRef<CallInfo | null>(null);
+  /** The call the other person has answered, and the one we have sent our offer for: they can answer before our microphone is ready. */
+  const answeredId = useRef<string | null>(null), offeredId = useRef<string | null>(null);
+  /** The same stream as `local`, which can still be stopped once this component is gone. */
+  const mine = useRef<MediaStream | null>(null);
   callRef.current = call;
 
   const cleanup = useCallback(() => {
+    // At once, not on the next render: whatever is still being set up for this call checks it.
+    callRef.current = null; answeredId.current = null; offeredId.current = null;
     pc.current?.close(); pc.current = null; queued.current = [];
-    setLocal((s) => { s?.getTracks().forEach((x) => x.stop()); return null; });
+    mine.current?.getTracks().forEach((x) => x.stop()); mine.current = null;
+    setLocal(null);
     setRemote(null); setCall(null); setMuted(false); setCameraOff(false); setSpeakerOn(false); setGuard(null); setTheirGuard(null); stopCallAudio();
     void secureScreen('call', false);
     for (const k of ['calls', 'talkCalls', 'me']) void client.invalidateQueries({ queryKey: [k] });
   }, [client]);
+  // Signed out mid-call (such as by a ban): the microphone, camera and connection go too.
+  useEffect(() => cleanup, [cleanup]);
 
-  /** Camera and microphone, and a peer connection that sends its ICE candidates to the other side. */
+  /** The call is over but the server's call:ended may never reach us: close the screen anyway. */
+  const lost = useCallback((callId: string) => {
+    if (callRef.current?.id !== callId) return;
+    toast(t('callEnded')); cleanup();
+  }, [toast, t, cleanup]);
+
+  /** Tells the server the two of you are connected. Without it a paid call is ended, not charged. */
+  const alive = useCallback((callId: string) => {
+    void api('POST', `/calls/${callId}/alive`).catch((e: unknown) => { if (e instanceof ApiError && (e.status === 404 || e.status === 409)) lost(callId); });
+  }, [lost]);
+
+  /**
+   * Camera and microphone, and a peer connection that sends its ICE candidates to the other side.
+   * Null when the call ended meanwhile, such as while the permission question was open.
+   */
   const prepare = useCallback(async (callId: string, wantVideo: boolean) => {
     // No camera without the face check: elsewhere a video call is answered and made as voice.
     const video = wantVideo && canVideo();
     const media = await getMedia(video);
+    if (callRef.current?.id !== callId) { media.getTracks().forEach((x) => x.stop()); return null; }
     startCallAudio(video); setSpeakerOn(video);
-    setLocal(media);
+    mine.current = media; setLocal(media);
     const { iceServers } = await api<{ iceServers: RTCIceServer[] }>('GET', '/calls/ice');
+    if (callRef.current?.id !== callId) return null; // cleanup has stopped the tracks
     const conn = newPeer({ iceServers });
     media.getTracks().forEach((track) => conn.addTrack(track, media));
     conn.ontrack = (e) => { setRemote(e.streams[0]); setPhase('live'); };
     conn.onicecandidate = (e) => { if (e.candidate) socket?.emit('call:signal', { callId, data: { candidate: e.candidate.toJSON() } }); };
-    conn.onconnectionstatechange = () => { if (conn.connectionState === 'failed') void api('POST', `/calls/${callId}/end`).catch(() => {}); };
+    conn.onconnectionstatechange = () => {
+      if (conn.connectionState === 'connected') alive(callId);
+      if (conn.connectionState === 'failed') void api('POST', `/calls/${callId}/end`).catch(() => {}).then(() => lost(callId));
+    };
     pc.current = conn;
     return conn;
+  }, [socket, alive, lost]);
+
+  /** The caller's offer, once both are true: the other person answered, and our microphone is ready. */
+  const offer = useCallback(async (callId: string) => {
+    const conn = pc.current;
+    if (!conn || !socket || callRef.current?.id !== callId || answeredId.current !== callId || offeredId.current === callId) return;
+    offeredId.current = callId;
+    setPhase('connecting');
+    const sdp = await conn.createOffer();
+    await conn.setLocalDescription(sdp);
+    socket.emit('call:signal', { callId, data: { sdp: { type: sdp.type, sdp: sdp.sdp } } });
   }, [socket]);
 
   const start = useCallback((p: Person, video: boolean, talk = false) => {
     if (!callsSupported()) return toast(t('callsNeedWeb'));
     void (async () => {
+      let id: string | null = null;
       try {
         await secureScreen('call', true); // before the call screen opens (see lib/secure)
         const info = await api<CallInfo>('POST', '/calls', { userId: p.userId, video: video && canVideo(), talk });
-        setCall(info); setPhase('outgoing');
-        await prepare(info.id, video);
+        id = info.id;
+        callRef.current = info; setCall(info); setPhase('outgoing');
+        if (await prepare(info.id, video)) await offer(info.id);
       } catch (e) {
+        if (id && callRef.current?.id !== id) return; // it had already ended
         toast(isMediaError(e) ? t('callMediaDenied') : errorText(e));
-        if (callRef.current) void api('POST', `/calls/${callRef.current.id}/end`).catch(() => {});
+        if (id) void api('POST', `/calls/${id}/end`).catch(() => {});
         cleanup();
       }
     })();
-  }, [toast, t, prepare, errorText, cleanup]);
+  }, [toast, t, prepare, offer, errorText, cleanup]);
 
   useEffect(() => {
     if (!socket) return;
@@ -85,11 +127,10 @@ export function CallProvider({ children }: { children: ReactNode }) {
     };
     const onAnswered = async ({ callId }: { callId: string }) => {
       const cur = callRef.current;
-      if (!cur || cur.id !== callId || !cur.outgoing || !pc.current) return;
+      if (!cur || cur.id !== callId || !cur.outgoing) return;
+      answeredId.current = callId;
       setPhase('connecting');
-      const offer = await pc.current.createOffer();
-      await pc.current.setLocalDescription(offer);
-      socket.emit('call:signal', { callId, data: { sdp: { type: offer.type, sdp: offer.sdp } } });
+      await offer(callId); // or `start` sends it, when the microphone is ready
     };
     const onSignal = async ({ callId, data }: { callId: string; data: unknown }) => {
       const conn = pc.current, d = data as Signal;
@@ -120,7 +161,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
       setCall({ ...cur, video: false }); setTheirGuard(null); toast(t('videoToVoice'));
     };
     const onShot = ({ name }: { name: string }) => toast(t('tookScreenshot', { name }));
-    const answered = (e: { callId: string }) => void onAnswered(e);
+    const answered = (e: { callId: string }) => void onAnswered(e).catch(() => { void api('POST', `/calls/${e.callId}/end`).catch(() => {}); lost(e.callId); });
     const signal = (e: { callId: string; data: unknown }) => void onSignal(e);
     socket.on('call:incoming', onIncoming); socket.on('call:answered', answered); socket.on('call:signal', signal); socket.on('call:ended', onEnded);
     socket.on('call:voice', onVoice); socket.on('screenshot', onShot);
@@ -128,17 +169,19 @@ export function CallProvider({ children }: { children: ReactNode }) {
       socket.off('call:incoming', onIncoming); socket.off('call:answered', answered); socket.off('call:signal', signal); socket.off('call:ended', onEnded);
       socket.off('call:voice', onVoice); socket.off('screenshot', onShot);
     };
-  }, [socket, cleanup, toast, t]);
+  }, [socket, cleanup, offer, lost, toast, t]);
 
   const answer = async () => {
     const cur = call!;
     if (!callsSupported()) { toast(t('callsNeedWeb')); return void decline(); }
     try {
       setPhase('connecting');
-      await prepare(cur.id, cur.video);
+      if (!(await prepare(cur.id, cur.video))) return;
       await api('POST', `/calls/${cur.id}/answer`);
-      setCall({ ...cur, status: 'ANSWERED' });
+      // It can end while that is on its way, such as when the caller is out of Sparks.
+      if (callRef.current?.id === cur.id) setCall({ ...cur, status: 'ANSWERED' });
     } catch (e) {
+      if (callRef.current?.id !== cur.id) return; // it had already ended
       toast(isMediaError(e) ? t('callMediaDenied') : errorText(e));
       void api('POST', `/calls/${cur.id}/decline`).catch(() => {});
       cleanup();
@@ -150,6 +193,14 @@ export function CallProvider({ children }: { children: ReactNode }) {
     local?.getTracks().filter((x) => x.kind === kind).forEach((x) => { x.enabled = !x.enabled; });
     if (kind === 'audio') setMuted((m) => !m); else setCameraOff((v) => !v);
   };
+
+  // Keep saying so while connected (see `alive`).
+  const callId = call?.id;
+  useEffect(() => {
+    if (!callId) return;
+    const timer = setInterval(() => { if (pc.current?.connectionState === 'connected') alive(callId); }, LIMITS.callAliveSeconds * 1000);
+    return () => clearInterval(timer);
+  }, [callId, alive]);
 
   // The face check: follow it while our camera is on, and tell the other side, so their screen says
   // why our picture is black. Blocked for too long while connected: the call carries on as voice.

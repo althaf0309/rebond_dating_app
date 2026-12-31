@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { AdminUser, Prisma, Report } from '@prisma/client';
+import type { AdminUser, Call, Prisma, Report } from '@prisma/client';
 import { SKUS, sparksPerMinute } from '@app/shared';
 import type { Sku } from '@app/shared';
 import type {
@@ -8,20 +8,24 @@ import type {
 } from '@app/shared';
 import type { z } from 'zod';
 import { ageOn, fail, PrismaService, Tx } from '../common';
+import { CallsService } from '../calls/calls.service';
 import { LikesService } from '../likes/likes.service';
 import { MediaStore } from '../profiles/media';
 import { fullUser, FullUser, ProfilesService } from '../profiles/profiles.service';
 import { RealtimeGateway } from '../realtime.gateway';
 import { PayoutsService } from '../payouts/payouts.service';
+import { GroupsService } from '../rooms/groups.service';
 import { payoutInfo } from '../talk/talk.service';
 import { config } from '../config';
 import { PanVerifier } from '../kyc/cashfree';
 import { KycService } from '../kyc/kyc.service';
 import { openPan } from '../kyc/pan';
-import { dueDate, financialYear, monthOf, quarterRange, ratePct } from '../tds/tds';
+import { dropUnneededPan, dueDate, financialYear, monthOf, quarterRange, ratePct } from '../tds/tds';
 import { requireAdminRole } from './admin-auth';
 
 const QUEUE = 30;
+/** What a ban closed, to tell the others once it is saved. */
+interface BanEffects { rooms: { roomId: string; other: string }[]; calls: Call[]; groups: string[] }
 const gone = () => fail(409, 'ALREADY_REVIEWED', 'Someone already handled this');
 
 @Injectable()
@@ -30,6 +34,7 @@ export class AdminService {
     private readonly db: PrismaService, private readonly profiles: ProfilesService, private readonly media: MediaStore,
     private readonly likes: LikesService, private readonly realtime: RealtimeGateway, private readonly payoutsX: PayoutsService,
     private readonly kyc: KycService, private readonly panCheck: PanVerifier,
+    private readonly calls: CallsService, private readonly groups: GroupsService,
   ) {}
 
   private audit(tx: Tx, admin: AdminUser, action: string, targetId: string, details: Prisma.InputJsonObject = {}) {
@@ -183,40 +188,43 @@ export class AdminService {
   }
 
   async resolveReport(admin: AdminUser, id: string, { action, note }: z.output<typeof reportResolveSchema>) {
-    const { userId, rooms } = await this.db.$transaction(async (tx) => {
+    const { userId, ban } = await this.db.$transaction(async (tx) => {
       const resolution = { status: action === 'BAN' ? 'ACTIONED' : 'DISMISSED', resolvedAt: new Date(), resolvedBy: admin.id, note } as const;
       const done = await tx.report.updateMany({ where: { id, status: 'OPEN' }, data: resolution });
       if (!done.count) throw gone();
       const { reportedId: userId } = await tx.report.findUniqueOrThrow({ where: { id } });
       if (action === 'DISMISS') {
         await this.audit(tx, admin, 'REPORT_DISMISSED', userId, { reportId: id, note });
-        return { userId, rooms: null };
+        return { userId, ban: null };
       }
       // A ban settles every open report about this person.
       await tx.report.updateMany({ where: { reportedId: userId, status: 'OPEN' }, data: resolution });
-      return { userId, rooms: await this.ban(tx, admin, userId, note, id) };
+      return { userId, ban: await this.ban(tx, admin, userId, note, id) };
     });
-    if (rooms) this.announceBan(userId, rooms);
+    if (ban) await this.announceBan(userId, ban);
   }
 
   // People
 
-  private async ban(tx: Tx, admin: AdminUser, userId: string, note: string, reportId?: string) {
+  private async ban(tx: Tx, admin: AdminUser, userId: string, note: string, reportId?: string): Promise<BanEffects> {
+    const calls = await this.calls.endOpen(tx, userId); // first: it takes the callers' locks
     // Leaves deleted and underage accounts as they are.
     await tx.user.updateMany({ where: { id: userId, status: 'ACTIVE' }, data: { status: 'BANNED' } });
     await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
-    const rooms = await this.likes.endAllMatches(tx, userId);
+    const rooms = await this.likes.endAllMatches(tx, userId), groups = await this.groups.leaveAll(tx, userId);
     await this.audit(tx, admin, 'USER_BANNED', userId, { note, ...(reportId && { reportId }) });
-    return rooms;
+    return { rooms, calls, groups };
   }
-  private announceBan(userId: string, rooms: { roomId: string; other: string }[]) {
+  private async announceBan(userId: string, { rooms, calls, groups }: BanEffects) {
+    this.calls.announceEnded(calls);
     for (const r of rooms) this.realtime.toUser(r.other, 'match:ended', { roomId: r.roomId });
+    await this.groups.announceLeft(groups, userId);
     this.realtime.disconnectUser(userId);
   }
 
   async setBanned(admin: AdminUser, userId: string, banned: boolean, note: string) {
     if (!banned) requireAdminRole(admin);
-    const rooms = await this.db.$transaction(async (tx) => {
+    const ban = await this.db.$transaction(async (tx) => {
       const user = await tx.user.findUnique({ where: { id: userId } });
       if (user?.status !== (banned ? 'ACTIVE' : 'BANNED')) throw gone();
       if (banned) return this.ban(tx, admin, userId, note);
@@ -224,7 +232,7 @@ export class AdminService {
       await this.audit(tx, admin, 'BAN_LIFTED', userId, { note });
       return null;
     });
-    if (rooms) this.announceBan(userId, rooms);
+    if (ban) await this.announceBan(userId, ban);
   }
 
   async person(admin: AdminUser, userId: string): Promise<PersonDetail> {
@@ -313,7 +321,10 @@ export class AdminService {
     await this.db.$transaction(async (tx) => {
       const n = await tx.payout.updateMany({ where: { id, status: 'REQUESTED' }, data: { status: paid ? 'PAID' : 'REJECTED', reference: d.reference, adminId: admin.id, decidedAt: new Date() } });
       if (!n.count) throw gone();
-      if (!paid) await tx.user.update({ where: { id: p.userId }, data: { earningsPaise: { increment: p.amountPaise } } });
+      if (!paid) {
+        await tx.user.update({ where: { id: p.userId }, data: { earningsPaise: { increment: p.amountPaise } } });
+        await dropUnneededPan(tx, p.userId);
+      }
       await this.audit(tx, admin, paid ? 'PAYOUT_PAID' : 'PAYOUT_REJECTED', p.userId, { payoutId: id, amountPaise: p.amountPaise, tdsPaise: p.tdsPaise, reference: d.reference });
     });
     this.realtime.toUser(p.userId, 'account:updated', {});

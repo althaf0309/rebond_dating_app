@@ -33,6 +33,19 @@ export function dueDate(month: string) {
 
 export const ratePct = () => config.TDS_RATE_BPS / 100;
 
+/**
+ * Whether the approved PAN has to stay for tax records: they were paid, or a payout is still on its
+ * way and will be reported with it. Rejected and failed payouts are not in the TDS report.
+ */
+export async function panNeeded(tx: Tx, userId: string) {
+  return (await tx.payout.count({ where: { userId, status: { in: ['REQUESTED', 'SENDING', 'PAID'] } } })) > 0;
+}
+/** After a payout was turned down or failed: the PAN of someone who has since deleted their account goes, if no other payout needs it. */
+export async function dropUnneededPan(tx: Tx, userId: string) {
+  const u = await tx.user.findUnique({ where: { id: userId }, select: { status: true } });
+  if (u?.status === 'DELETED' && !(await panNeeded(tx, userId))) await tx.kycCheck.deleteMany({ where: { userId } });
+}
+
 /** The automatic PAN check found their approved PAN is not linked to Aadhaar, which makes it inoperative. */
 export async function panInoperative(tx: Tx, userId: string) {
   const k = await tx.kycCheck.findFirst({ where: { userId, status: 'APPROVED' }, orderBy: { createdAt: 'desc' }, select: { checkAadhaar: true } });

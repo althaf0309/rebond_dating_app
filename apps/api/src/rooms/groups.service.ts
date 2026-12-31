@@ -83,16 +83,29 @@ export class GroupsService {
 
   /** Leaving hands an owned room to another member; the last one out closes it. */
   async leave(roomId: string, userId: string) {
-    await this.db.$transaction(async (tx) => {
-      await lock(tx, `room:${roomId}`);
-      const room = await tx.room.findUnique({ where: { id: roomId }, include: { members: true } });
-      if (room?.type !== 'GROUP' || !room.members.some((m) => m.userId === userId)) throw fail(404, 'ROOM_NOT_FOUND', 'Room not found');
-      await tx.roomMember.delete({ where: { roomId_userId: { roomId, userId } } });
-      const rest = room.members.filter((m) => m.userId !== userId);
-      if (!rest.length) await tx.room.update({ where: { id: roomId }, data: { closedAt: room.closedAt ?? new Date() } });
-      else if (room.ownerId === userId) await tx.room.update({ where: { id: roomId }, data: { ownerId: rest[0].userId } });
-    });
+    if (!(await this.db.$transaction((tx) => this.removeMember(tx, roomId, userId)))) throw fail(404, 'ROOM_NOT_FOUND', 'Room not found');
     await this.notify(roomId, userId);
+  }
+
+  /** Leaves every private room and drops their invites, for a ban or account deletion. Returns the rooms, for `announceLeft`. */
+  async leaveAll(tx: Tx, userId: string): Promise<string[]> {
+    const rooms = await tx.roomMember.findMany({ where: { userId, room: { type: 'GROUP' } }, select: { roomId: true }, orderBy: { roomId: 'asc' } });
+    for (const r of rooms) await this.removeMember(tx, r.roomId, userId);
+    await tx.roomInvite.deleteMany({ where: { OR: [{ toId: userId }, { fromId: userId }] } });
+    return rooms.map((r) => r.roomId);
+  }
+  async announceLeft(roomIds: string[], userId: string) { for (const id of roomIds) await this.notify(id, userId); }
+
+  /** False when they were not in the room. */
+  private async removeMember(tx: Tx, roomId: string, userId: string) {
+    await lock(tx, `room:${roomId}`);
+    const room = await tx.room.findUnique({ where: { id: roomId }, include: { members: true } });
+    if (room?.type !== 'GROUP' || !room.members.some((m) => m.userId === userId)) return false;
+    await tx.roomMember.delete({ where: { roomId_userId: { roomId, userId } } });
+    const rest = room.members.filter((m) => m.userId !== userId);
+    if (!rest.length) await tx.room.update({ where: { id: roomId }, data: { closedAt: room.closedAt ?? new Date() } });
+    else if (room.ownerId === userId) await tx.room.update({ where: { id: roomId }, data: { ownerId: rest[0].userId } });
+    return true;
   }
 
   async close(roomId: string, userId: string) {
